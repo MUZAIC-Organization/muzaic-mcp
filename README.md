@@ -148,6 +148,16 @@ Create `.vscode/mcp.json` in your workspace:
 | `muzaic_generate_music` | Generate a single AI music track | 1 token/sec |
 | `muzaic_create_soundtrack` | Create multi-region soundtrack with different styles | 1 token/sec |
 | `muzaic_regenerate` | Regenerate music from a previous hash | 1 token/sec |
+| `muzaic_context_soundtrack` | Spot/ad from a scene list (music, optional SFX & voiceover) | ceil(sec) × versions |
+
+### Environment variables
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `MUZAIC_API_KEY` | _(required)_ | Secret key from [adminpanel.muzaic.ai](https://adminpanel.muzaic.ai/) |
+| `MUZAIC_API_URL` | `https://m10.muzaic.ai` | Core API base URL (use M11 for internal testing) |
+| `MUZAIC_OUTPUT_DIR` | _(empty)_ | If set, `muzaic_context_soundtrack` also saves MP3s here as `<slug>_vN.mp3` |
+| `MUZAIC_HTTP_TIMEOUT` | `300` | HTTP timeout in seconds (context soundtrack can be slow) |
 
 ---
 
@@ -160,6 +170,7 @@ Try these with Claude, Cursor, or any MCP client:
 - `"Generate a cinematic soundtrack that starts calm and builds to epic over 2 minutes"`
 - `"Make a 30-second chill ambient track for a meditation app intro"`
 - `"Create a soundtrack with 3 sections: calm intro, energetic middle, peaceful outro"`
+- `"Zrób 30-sekundowy spot radiowy dla pizzerii Da Mario w Krakowie: poniedziałki −20%, ciepło i z humorem, męski głos, z SFX"`
 
 ---
 
@@ -247,6 +258,33 @@ which uvx
 Music generation can take up to 5 minutes for 20-minute tracks. This is normal. If using MCP Inspector in dev mode, you may see timeout errors even though the generation completes.
 
 ---
+
+## 🧪 Internal branch testing (Claude Code → M11)
+
+Use the `feature/context-soundtrack` branch without publishing to PyPI:
+
+```json
+{
+  "mcpServers": {
+    "Muzaic-dev": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/MUZAIC-Organization/muzaic-mcp@feature/context-soundtrack",
+        "muzaic-mcp"
+      ],
+      "env": {
+        "MUZAIC_API_KEY": "<test key with /context-to-soundtrack origin access>",
+        "MUZAIC_API_URL": "<M11 core API base URL>",
+        "MUZAIC_OUTPUT_DIR": "~/muzaic-mcp-out",
+        "MUZAIC_HTTP_TIMEOUT": "300"
+      }
+    }
+  }
+}
+```
+
+Or run locally from a checkout: `uv run mcp dev muzaic_mcp/server.py` / MCP Inspector with the same env. Start with `versions: 1`.
 
 ## 🧪 Development
 

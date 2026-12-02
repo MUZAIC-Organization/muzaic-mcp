@@ -12,15 +12,20 @@ Docs: https://docs.muzaic.ai/
 from __future__ import annotations
 
 import json
-import os
 import logging
+import math
+import os
+import re
 from contextlib import asynccontextmanager
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import httpx
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from muzaic_mcp import __version__
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -29,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field
 BASE_URL = os.getenv("MUZAIC_API_URL", "https://m10.muzaic.ai")
 API_KEY = os.getenv("MUZAIC_API_KEY", "")
 HTTP_TIMEOUT = int(os.getenv("MUZAIC_HTTP_TIMEOUT", "300"))
+OUTPUT_DIR = os.getenv("MUZAIC_OUTPUT_DIR", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 logging.basicConfig(level=LOG_LEVEL)
@@ -88,7 +94,9 @@ mcp = FastMCP(
         "keyframes for dynamic changes over time (all params except tempo). "
         "Keyframe positions are percentages of track duration (0-100). "
         "1 token = 1 second of audio. "
-        "Use muzaic_get_tags to discover available styles before generating."
+        "Use muzaic_get_tags to discover available styles before generating. "
+        "For spots and ads from a written scene list (music/SFX/voiceover), "
+        "use muzaic_context_soundtrack."
     ),
     lifespan=app_lifespan,
 )
@@ -191,6 +199,167 @@ def _format_generation_result(data: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def _slugify(title: str) -> str:
+    """Filesystem-safe slug from a title."""
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", title.strip().lower()).strip("-")
+    return (slug or "soundtrack")[:60]
+
+
+def _text_geometry(z_index: int = 1) -> Dict[str, Any]:
+    return {
+        "top": 40, "left": 40, "width": 400, "height": 80,
+        "rotation": 0, "transparency": 0, "locked": False,
+        "zIndex": z_index, "coverage": 0.1,
+    }
+
+
+def _image_geometry(z_index: int = 0) -> Dict[str, Any]:
+    return {
+        "top": 0, "left": 0, "width": 800, "height": 600,
+        "rotation": 0, "transparency": 0, "locked": False,
+        "zIndex": z_index, "coverage": 0.5,
+    }
+
+
+def _scenes_to_design(params: "ContextSoundtrackInput") -> Dict[str, Any]:
+    """Map a scene list into a Canva-shaped /context-to-soundtrack body."""
+    pages: List[Dict[str, Any]] = []
+    start = 0.0
+    for i, scene in enumerate(params.scenes):
+        duration = float(scene.duration)
+        elements: List[Dict[str, Any]] = []
+        text_chars = 0
+        images = 0
+
+        if scene.on_screen_text:
+            text = scene.on_screen_text.strip()
+            if text:
+                text_chars = len(text)
+                elements.append({
+                    "kind": "text",
+                    "text": text,
+                    "role": "heading",
+                    "regions": [{"text": text}],
+                    "geometry": _text_geometry(z_index=1),
+                })
+
+        if scene.visual:
+            visual = scene.visual.strip()
+            if visual:
+                images = 1
+                elements.append({
+                    "kind": "image",
+                    "altText": visual,
+                    "geometry": _image_geometry(z_index=0),
+                })
+
+        pages.append({
+            "id": f"page-{i}",
+            "index": i,
+            "status": "ok",
+            "isCurrent": i == 0,
+            "locked": False,
+            "timing": {
+                "startSec": start,
+                "durationSec": duration,
+                "source": "estimated",
+            },
+            "elements": elements,
+            "stats": {
+                "textChars": text_chars,
+                "images": images,
+                "videos": 0,
+                "maxVideoSec": 0,
+            },
+        })
+        start += duration
+
+    total = start
+    body: Dict[str, Any] = {
+        "schemaVersion": 2,
+        "versions": params.versions,
+        "uniqueVersions": params.versions > 1,
+        "name": params.title,
+        "locale": params.locale,
+        "music": params.music,
+        "sfx": params.sfx,
+        "voiceover": params.voiceover,
+        "design": {
+            "title": params.title,
+            "totalDurationSec": total,
+            "pageCount": len(pages),
+            "colors": [],
+        },
+        "pages": pages,
+        "client": {
+            "appVersion": __version__,
+            "extractionMs": 0,
+            "truncated": False,
+        },
+    }
+
+    if params.voiceover_script:
+        body["voiceoverScript"] = params.voiceover_script
+        body["voiceoverMode"] = "manual"
+    if params.voiceover_gender:
+        body["voiceoverGender"] = params.voiceover_gender
+    if params.voiceover_pace:
+        body["voiceoverPace"] = params.voiceover_pace
+    if params.voiceover_emotion:
+        body["voiceoverEmotion"] = params.voiceover_emotion
+    if params.sfx_density:
+        body["sfxDensity"] = params.sfx_density
+    if params.sfx_mode:
+        body["sfxMode"] = params.sfx_mode
+    if params.music_tags:
+        body["musicTags"] = params.music_tags
+        body["musicMode"] = "manual"
+    if params.motive_id is not None:
+        body["motiveId"] = params.motive_id
+    if params.music_params:
+        body["musicParams"] = params.music_params
+
+    return body
+
+
+def _format_context_result(
+    data: Dict[str, Any],
+    local_paths: Optional[Dict[int, str]] = None,
+) -> Dict[str, Any]:
+    """Short summary for Claude — drop regionDetails and other bulk fields."""
+    local_paths = local_paths or {}
+    soundtracks = []
+    for entry in data.get("soundtracks") or []:
+        if not isinstance(entry, dict):
+            continue
+        version = entry.get("version")
+        item: Dict[str, Any] = {
+            "version": version,
+            "name": entry.get("name"),
+            "mp3": entry.get("mp3") or entry.get("wav") or entry.get("url") or "",
+            "audioDuration": entry.get("audioDuration") or entry.get("duration") or 0,
+            "soundtrackHash": entry.get("soundtrackHash") or entry.get("hash") or "",
+            "hasVoiceover": bool(entry.get("hasVoiceover")),
+            "suggestExtendDesign": bool(entry.get("suggestExtendDesign")),
+            "regions": entry.get("regions") or [],
+        }
+        if isinstance(version, int) and version in local_paths:
+            item["localPath"] = local_paths[version]
+        soundtracks.append(item)
+
+    return {
+        "status": "success",
+        "tokensUsed": data.get("tokensUsed"),
+        "analysisId": data.get("analysisId"),
+        "versionCount": data.get("versionCount") or len(soundtracks),
+        "soundtracks": soundtracks,
+        "message": (
+            "Soundtrack versions ready. Play localPath or mp3 URLs. "
+            "To revise, call again with different layers/script/tags."
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Enums & Input Models
 # ---------------------------------------------------------------------------
@@ -264,6 +433,69 @@ class ValidateTagsInput(BaseModel):
 class AccountInfoInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
+
+
+class Scene(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    duration: float = Field(..., description="Scene length in seconds", gt=0, le=MAX_DURATION)
+    on_screen_text: Optional[str] = Field(
+        default=None,
+        description="Text shown on screen in this scene (headings, CTAs, product names)",
+    )
+    visual: Optional[str] = Field(
+        default=None,
+        description="Short description of what is seen (used as image alt text for analysis)",
+    )
+
+
+class ContextSoundtrackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(..., description="Spot / campaign title", min_length=1, max_length=200)
+    locale: str = Field(default="en", description="Language for titles and voiceover, e.g. en, pl")
+    scenes: List[Scene] = Field(
+        ...,
+        description="Ordered scene list forming a gap-free timeline",
+        min_length=1,
+    )
+    music: bool = Field(default=True, description="Include music layer")
+    sfx: bool = Field(default=False, description="Include sound effects")
+    voiceover: bool = Field(default=False, description="Include spoken voiceover")
+    voiceover_script: Optional[str] = Field(
+        default=None,
+        description="Exact narration script (sets voiceoverMode=manual)",
+    )
+    voiceover_gender: Optional[str] = Field(default=None, description="e.g. male, female")
+    voiceover_pace: Optional[str] = Field(default=None, description="e.g. slow, normal, fast")
+    voiceover_emotion: Optional[str] = Field(default=None, description="e.g. warm, energetic")
+    sfx_density: Optional[str] = Field(
+        default=None,
+        description="none / sparse / moderate / dense",
+    )
+    sfx_mode: Optional[str] = Field(
+        default=None,
+        description="e.g. realistic, commercial",
+    )
+    music_tags: Optional[List[int]] = Field(
+        default=None,
+        description="Optional tag IDs to pin music style (from muzaic_get_tags)",
+    )
+    motive_id: Optional[int] = Field(default=None, description="Optional motive ID to pin")
+    music_params: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional music params (intensity/tempo/rhythm/tone/variance 1-9)",
+    )
+    versions: int = Field(
+        default=1,
+        description="How many takes to return (1-4). Cost ≈ ceil(total_sec) × versions",
+        ge=1,
+        le=4,
+    )
+
+    @model_validator(mode="after")
+    def _at_least_one_layer(self) -> "ContextSoundtrackInput":
+        if not (self.music or self.sfx or self.voiceover):
+            raise ValueError("At least one of music, sfx, voiceover must be true")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -506,6 +738,75 @@ async def muzaic_account_info(params: AccountInfoInput, ctx=None) -> str:
         return f"## Muzaic Account\n\n- **Balance**: {balance} tokens\n- **Used**: {used} tokens\n- 1 token = 1 second of audio"
     except Exception as e:
         return _handle_api_error(e)
+
+
+@mcp.tool(
+    name="muzaic_context_soundtrack",
+    annotations={
+        "title": "Generate Soundtrack from Scene List",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
+async def muzaic_context_soundtrack(params: ContextSoundtrackInput, ctx=None) -> str:
+    """Generate music / SFX / voiceover from a written scene list (spot or ad).
+
+    Write the scene list and optional narration script first, then call this tool.
+    Cost: ceil(total scene seconds) × versions tokens. Prefer versions=1 while iterating.
+    If MUZAIC_OUTPUT_DIR is set, MP3s are also saved there as <slug>_vN.mp3.
+
+    To revise (different voice, no SFX, other tags), call again with updated fields.
+    """
+    if params.music_params:
+        err = _validate_params(params.music_params)
+        if err:
+            return err
+
+    total_sec = sum(float(s.duration) for s in params.scenes)
+    if total_sec > MAX_DURATION:
+        return f"Error: total scene duration {total_sec}s exceeds max {MAX_DURATION}s."
+
+    body = _scenes_to_design(params)
+    estimated_cost = math.ceil(total_sec) * params.versions
+
+    try:
+        client = _get_client(ctx)
+        resp = await client.post("/context-to-soundtrack", json=body)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        return _handle_api_error(e)
+
+    local_paths: Dict[int, str] = {}
+    if OUTPUT_DIR:
+        out = Path(OUTPUT_DIR).expanduser()
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return f"Error: cannot create MUZAIC_OUTPUT_DIR {out}: {e}"
+
+        slug = _slugify(params.title)
+        for entry in data.get("soundtracks") or []:
+            if not isinstance(entry, dict):
+                continue
+            version = entry.get("version")
+            url = entry.get("mp3") or entry.get("wav") or ""
+            if not isinstance(version, int) or not url:
+                continue
+            dest = out / f"{slug}_v{version}.mp3"
+            try:
+                file_resp = await client.get(url)
+                file_resp.raise_for_status()
+                dest.write_bytes(file_resp.content)
+                local_paths[version] = str(dest)
+            except Exception as e:
+                logger.warning("Failed to download version %s to %s: %s", version, dest, e)
+
+    result = _format_context_result(data, local_paths)
+    result["estimatedCostTokens"] = estimated_cost
+    return json.dumps(result, indent=2)
 
 
 # ---------------------------------------------------------------------------

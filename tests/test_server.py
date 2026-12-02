@@ -7,7 +7,9 @@ from muzaic_mcp import __version__
 from muzaic_mcp.server import (
     _validate_params,
     _format_generation_result,
+    _format_context_result,
     _handle_api_error,
+    _scenes_to_design,
     app_lifespan,
     mcp,
     muzaic_get_tags,
@@ -16,6 +18,7 @@ from muzaic_mcp.server import (
     muzaic_regenerate,
     muzaic_validate_tags,
     muzaic_account_info,
+    muzaic_context_soundtrack,
     GetTagsInput,
     GenerateMusicInput,
     CreateSoundtrackInput,
@@ -23,6 +26,8 @@ from muzaic_mcp.server import (
     RegenerateInput,
     ValidateTagsInput,
     AccountInfoInput,
+    ContextSoundtrackInput,
+    Scene,
     ResponseFormat,
     NormalizeMode,
     RegionAction,
@@ -677,3 +682,159 @@ def test_get_tags_cache_missing_lifespan():
     
     result = _get_tags_cache(None)
     assert result == {}
+
+
+# ---------------------------------------------------------------------------
+# Context soundtrack (scene list → /context-to-soundtrack)
+# ---------------------------------------------------------------------------
+
+def test_scenes_to_design_continuous_pages_and_voiceover():
+    """Three scenes map to gap-free pages; script sets voiceoverMode=manual."""
+    params = ContextSoundtrackInput(
+        title="Da Mario",
+        locale="pl",
+        scenes=[
+            Scene(duration=5, on_screen_text="Da Mario", visual="pizza from oven"),
+            Scene(duration=15, on_screen_text="Poniedziałki -20%"),
+            Scene(duration=10, visual="logo neon"),
+        ],
+        music=True,
+        sfx=True,
+        voiceover=True,
+        voiceover_script="W poniedziałki pizza smakuje lepiej.",
+        voiceover_gender="male",
+        sfx_density="moderate",
+        versions=2,
+    )
+    body = _scenes_to_design(params)
+
+    assert body["schemaVersion"] == 2
+    assert body["design"]["totalDurationSec"] == 30.0
+    assert body["design"]["pageCount"] == 3
+    assert body["versions"] == 2
+    assert body["locale"] == "pl"
+    assert body["music"] is True
+    assert body["sfx"] is True
+    assert body["voiceover"] is True
+    assert body["voiceoverScript"] == "W poniedziałki pizza smakuje lepiej."
+    assert body["voiceoverMode"] == "manual"
+    assert body["voiceoverGender"] == "male"
+    assert body["sfxDensity"] == "moderate"
+
+    pages = body["pages"]
+    assert len(pages) == 3
+    assert pages[0]["timing"] == {"startSec": 0.0, "durationSec": 5.0, "source": "estimated"}
+    assert pages[1]["timing"]["startSec"] == 5.0
+    assert pages[2]["timing"]["startSec"] == 20.0
+    assert pages[2]["timing"]["durationSec"] == 10.0
+
+    kinds0 = [e["kind"] for e in pages[0]["elements"]]
+    assert kinds0 == ["text", "image"]
+    assert pages[0]["elements"][0]["text"] == "Da Mario"
+    assert pages[0]["elements"][1]["altText"] == "pizza from oven"
+    assert pages[0]["stats"]["textChars"] == len("Da Mario")
+    assert pages[0]["stats"]["images"] == 1
+
+    assert pages[1]["elements"][0]["kind"] == "text"
+    assert pages[2]["elements"][0]["kind"] == "image"
+    assert pages[2]["elements"][0]["altText"] == "logo neon"
+
+
+def test_context_soundtrack_input_requires_a_layer():
+    """Pydantic rejects requests with all layers off."""
+    with pytest.raises(Exception) as exc_info:
+        ContextSoundtrackInput(
+            title="Silent",
+            scenes=[Scene(duration=5)],
+            music=False,
+            sfx=False,
+            voiceover=False,
+        )
+    assert "music" in str(exc_info.value).lower() or "layer" in str(exc_info.value).lower()
+
+
+def test_format_context_result_drops_region_details():
+    """Summarized response keeps regions but not regionDetails."""
+    raw = {
+        "tokensUsed": 30,
+        "analysisId": "a1",
+        "versionCount": 1,
+        "soundtracks": [
+            {
+                "version": 1,
+                "name": "Warm bed",
+                "mp3": "https://example.com/a.mp3",
+                "audioDuration": 30,
+                "soundtrackHash": "hash1",
+                "hasVoiceover": True,
+                "suggestExtendDesign": False,
+                "regions": [{"time": 0, "duration": 30, "motiveId": 3}],
+                "regionDetails": [{"huge": "blob"}],
+            }
+        ],
+    }
+    result = _format_context_result(raw)
+    assert result["tokensUsed"] == 30
+    assert "regionDetails" not in result["soundtracks"][0]
+    assert result["soundtracks"][0]["regions"][0]["motiveId"] == 3
+    assert result["soundtracks"][0]["mp3"] == "https://example.com/a.mp3"
+
+
+@pytest.mark.asyncio
+async def test_muzaic_context_soundtrack_posts_and_summarizes(mock_client):
+    """Tool posts to /context-to-soundtrack and returns a short summary."""
+    api_response = {
+        "tokensUsed": 30,
+        "analysisId": "an-42",
+        "versionCount": 1,
+        "soundtracks": [
+            {
+                "version": 1,
+                "name": "Sunny travel bed",
+                "mp3": "https://example.com/audio.mp3",
+                "audioDuration": 30.0,
+                "soundtrackHash": "abc",
+                "hasVoiceover": False,
+                "suggestExtendDesign": False,
+                "regions": [{"time": 0, "duration": 30, "tags": [1], "motiveId": 2}],
+                "regionDetails": [{"noise": True}],
+            }
+        ],
+    }
+    post_resp = MagicMock(
+        raise_for_status=MagicMock(),
+        json=MagicMock(return_value=api_response),
+    )
+    mock_client.post = AsyncMock(return_value=post_resp)
+
+    _lifespan_state["http_client"] = mock_client
+    try:
+        params = ContextSoundtrackInput(
+            title="Launch",
+            scenes=[
+                Scene(duration=10, on_screen_text="Hello", visual="product"),
+                Scene(duration=20, on_screen_text="Buy now"),
+            ],
+            music=True,
+            versions=1,
+        )
+        result = await muzaic_context_soundtrack(params, ctx=None)
+        data = json.loads(result)
+
+        mock_client.post.assert_awaited_once()
+        call_args = mock_client.post.await_args
+        assert call_args.args[0] == "/context-to-soundtrack"
+        body = call_args.kwargs["json"]
+        assert body["schemaVersion"] == 2
+        assert body["design"]["totalDurationSec"] == 30.0
+        assert len(body["pages"]) == 2
+
+        assert data["status"] == "success"
+        assert data["tokensUsed"] == 30
+        assert data["estimatedCostTokens"] == 30
+        assert len(data["soundtracks"]) == 1
+        assert "regionDetails" not in data["soundtracks"][0]
+        assert data["soundtracks"][0]["soundtrackHash"] == "abc"
+        assert data["soundtracks"][0]["mp3"] == "https://example.com/audio.mp3"
+    finally:
+        _lifespan_state.clear()
