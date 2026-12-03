@@ -9,6 +9,7 @@ from muzaic_mcp.server import (
     _format_generation_result,
     _format_context_result,
     _handle_api_error,
+    CONTEXT_ORIGIN,
     _scenes_to_design,
     app_lifespan,
     mcp,
@@ -782,7 +783,7 @@ def test_format_context_result_drops_region_details():
 
 @pytest.mark.asyncio
 async def test_muzaic_context_soundtrack_posts_and_summarizes(mock_client):
-    """Tool posts to /context-to-soundtrack and returns a short summary."""
+    """Tool posts to /context-to-soundtrack/{origin} and returns a short summary."""
     api_response = {
         "tokensUsed": 30,
         "analysisId": "an-42",
@@ -823,7 +824,7 @@ async def test_muzaic_context_soundtrack_posts_and_summarizes(mock_client):
 
         mock_client.post.assert_awaited_once()
         call_args = mock_client.post.await_args
-        assert call_args.args[0] == "/context-to-soundtrack"
+        assert call_args.args[0] == f"/context-to-soundtrack/{CONTEXT_ORIGIN}"
         body = call_args.kwargs["json"]
         assert body["schemaVersion"] == 2
         assert body["design"]["totalDurationSec"] == 30.0
@@ -831,7 +832,8 @@ async def test_muzaic_context_soundtrack_posts_and_summarizes(mock_client):
 
         assert data["status"] == "success"
         assert data["tokensUsed"] == 30
-        assert data["estimatedCostTokens"] == 30
+        assert data["estimatedGenerationCredits"] == 1
+        assert "estimatedCostTokens" not in data
         assert len(data["soundtracks"]) == 1
         assert "regionDetails" not in data["soundtracks"][0]
         assert data["soundtracks"][0]["soundtrackHash"] == "abc"

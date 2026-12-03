@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import re
 from contextlib import asynccontextmanager
@@ -32,6 +31,8 @@ from muzaic_mcp import __version__
 # ---------------------------------------------------------------------------
 
 BASE_URL = os.getenv("MUZAIC_API_URL", "https://m10.muzaic.ai")
+# Origin segment on /context-to-soundtrack/{origin}. The account's own origin, not a fixed product.
+CONTEXT_ORIGIN = os.getenv("MUZAIC_ORIGIN", "studio").strip() or "studio"
 API_KEY = os.getenv("MUZAIC_API_KEY", "")
 HTTP_TIMEOUT = int(os.getenv("MUZAIC_HTTP_TIMEOUT", "300"))
 OUTPUT_DIR = os.getenv("MUZAIC_OUTPUT_DIR", "")
@@ -95,8 +96,8 @@ mcp = FastMCP(
         "Keyframe positions are percentages of track duration (0-100). "
         "1 token = 1 second of audio. "
         "Use muzaic_get_tags to discover available styles before generating. "
-        "For spots and ads from a written scene list (music/SFX/voiceover), "
-        "use muzaic_context_soundtrack."
+        "For a spot or ad, pass a short brief to muzaic_context_soundtrack. "
+        "The service analyzes it and bills generation credits per enabled layer, not seconds."
     ),
     lifespan=app_lifespan,
 )
@@ -454,7 +455,7 @@ class ContextSoundtrackInput(BaseModel):
     locale: str = Field(default="en", description="Language for titles and voiceover, e.g. en, pl")
     scenes: List[Scene] = Field(
         ...,
-        description="Ordered scene list forming a gap-free timeline",
+        description="Brief on a timeline: duration, offer, lines that must be said, and what is on screen. Analysis writes the soundtrack plan.",
         min_length=1,
     )
     music: bool = Field(default=True, description="Include music layer")
@@ -462,7 +463,7 @@ class ContextSoundtrackInput(BaseModel):
     voiceover: bool = Field(default=False, description="Include spoken voiceover")
     voiceover_script: Optional[str] = Field(
         default=None,
-        description="Exact narration script (sets voiceoverMode=manual)",
+        description="Only when the caller dictated the exact words. Leave empty so analysis writes the narration.",
     )
     voiceover_gender: Optional[str] = Field(default=None, description="e.g. male, female")
     voiceover_pace: Optional[str] = Field(default=None, description="e.g. slow, normal, fast")
@@ -751,10 +752,12 @@ async def muzaic_account_info(params: AccountInfoInput, ctx=None) -> str:
     },
 )
 async def muzaic_context_soundtrack(params: ContextSoundtrackInput, ctx=None) -> str:
-    """Generate music / SFX / voiceover from a written scene list (spot or ad).
+    """Generate music / SFX / voiceover from a short brief (spot or ad).
 
-    Write the scene list and optional narration script first, then call this tool.
-    Cost: ceil(total scene seconds) × versions tokens. Prefer versions=1 while iterating.
+    Pass the caller's brief: duration, offer, tone, lines that must be said, and optional version directions.
+    Do not write the final narration unless the caller dictated the exact words. The service analyzes the brief.
+    Cost: one generation credit per enabled layer (music, sfx, voiceover) × versions. Same bill as context-to-soundtrack, not one token per second.
+    Prefer versions=1 while iterating.
     If MUZAIC_OUTPUT_DIR is set, MP3s are also saved there as <slug>_vN.mp3.
 
     To revise (different voice, no SFX, other tags), call again with updated fields.
@@ -769,11 +772,12 @@ async def muzaic_context_soundtrack(params: ContextSoundtrackInput, ctx=None) ->
         return f"Error: total scene duration {total_sec}s exceeds max {MAX_DURATION}s."
 
     body = _scenes_to_design(params)
-    estimated_cost = math.ceil(total_sec) * params.versions
+    # ponytail: default layer_costs.php is 1 credit per enabled layer and 0 per second. The server bill wins if those rates change.
+    estimated_credits = (int(params.music) + int(params.sfx) + int(params.voiceover)) * params.versions
 
     try:
         client = _get_client(ctx)
-        resp = await client.post("/context-to-soundtrack", json=body)
+        resp = await client.post(f"/context-to-soundtrack/{CONTEXT_ORIGIN}", json=body)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
@@ -805,7 +809,7 @@ async def muzaic_context_soundtrack(params: ContextSoundtrackInput, ctx=None) ->
                 logger.warning("Failed to download version %s to %s: %s", version, dest, e)
 
     result = _format_context_result(data, local_paths)
-    result["estimatedCostTokens"] = estimated_cost
+    result["estimatedGenerationCredits"] = estimated_credits
     return json.dumps(result, indent=2)
 
 

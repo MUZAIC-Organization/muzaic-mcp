@@ -148,7 +148,7 @@ Create `.vscode/mcp.json` in your workspace:
 | `muzaic_generate_music` | Generate a single AI music track | 1 token/sec |
 | `muzaic_create_soundtrack` | Create multi-region soundtrack with different styles | 1 token/sec |
 | `muzaic_regenerate` | Regenerate music from a previous hash | 1 token/sec |
-| `muzaic_context_soundtrack` | Spot/ad from a scene list (music, optional SFX & voiceover) | ceil(sec) × versions |
+| `muzaic_context_soundtrack` | Spot/ad from a short brief (music, optional SFX and voiceover). The service analyzes the brief. | 1 generation credit per enabled layer × versions |
 
 ### Environment variables
 
