@@ -751,40 +751,6 @@ async def muzaic_account_info(params: AccountInfoInput, ctx=None) -> str:
         "openWorldHint": True,
     },
 )
-async def _context_soundtrack_client(ctx):
-    """Stdio uses the configured key and MUZAIC_ORIGIN. HTTP uses the logged-in user's token and their organization origin."""
-    token = None
-    try:
-        from mcp.server.auth.middleware.auth_context import get_access_token
-        token = get_access_token()
-    except Exception:
-        token = None
-    if token is None:
-        return _get_client(ctx), f"/context-to-soundtrack/{CONTEXT_ORIGIN}", False
-
-    admin = os.getenv("MUZAIC_ADMIN_API_URL", "").rstrip("/")
-    if not admin:
-        raise RuntimeError("MUZAIC_ADMIN_API_URL is not set")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as probe:
-        session = await probe.get(
-            f"{admin}/oauth/mcp/session",
-            headers={"Authorization": f"Bearer {token.token}"},
-        )
-        session.raise_for_status()
-        origin = str(session.json().get("origin") or "").strip()
-    if not origin or "/" in origin:
-        raise RuntimeError("organization origin is missing")
-    client = httpx.AsyncClient(
-        base_url=BASE_URL,
-        headers={
-            "Authorization": f"Bearer {token.token}",
-            "Content-Type": "application/json",
-        },
-        timeout=httpx.Timeout(HTTP_TIMEOUT, connect=10.0),
-    )
-    return client, f"/context-to-soundtrack/{origin}", True
-
-
 async def muzaic_context_soundtrack(params: ContextSoundtrackInput, ctx=None) -> str:
     """Generate music / SFX / voiceover from a short brief (spot or ad).
 
@@ -809,41 +775,38 @@ async def muzaic_context_soundtrack(params: ContextSoundtrackInput, ctx=None) ->
     # ponytail: default layer_costs.php is 1 credit per enabled layer and 0 per second. The server bill wins if those rates change.
     estimated_credits = (int(params.music) + int(params.sfx) + int(params.voiceover)) * params.versions
 
-    own_client = False
-    client = None
     local_paths: Dict[int, str] = {}
     try:
-        client, path, own_client = await _context_soundtrack_client(ctx)
-        resp = await client.post(path, json=body)
+        client = _get_client(ctx)
+        resp = await client.post(f"/context-to-soundtrack/{CONTEXT_ORIGIN}", json=body)
         resp.raise_for_status()
         data = resp.json()
-
-        if OUTPUT_DIR:
-            out = Path(OUTPUT_DIR).expanduser()
-            out.mkdir(parents=True, exist_ok=True)
-            slug = _slugify(params.title)
-            for entry in data.get("soundtracks") or []:
-                if not isinstance(entry, dict):
-                    continue
-                version = entry.get("version")
-                url = entry.get("mp3") or entry.get("wav") or ""
-                if not isinstance(version, int) or not url:
-                    continue
-                dest = out / f"{slug}_v{version}.mp3"
-                try:
-                    file_resp = await client.get(url)
-                    file_resp.raise_for_status()
-                    dest.write_bytes(file_resp.content)
-                    local_paths[version] = str(dest)
-                except Exception as e:
-                    logger.warning("Failed to download version %s to %s: %s", version, dest, e)
-    except OSError as e:
-        return f"Error: cannot create MUZAIC_OUTPUT_DIR: {e}"
     except Exception as e:
         return _handle_api_error(e)
-    finally:
-        if own_client and client is not None:
-            await client.aclose()
+
+    if OUTPUT_DIR:
+        out = Path(OUTPUT_DIR).expanduser()
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return f"Error: cannot create MUZAIC_OUTPUT_DIR {out}: {e}"
+
+        slug = _slugify(params.title)
+        for entry in data.get("soundtracks") or []:
+            if not isinstance(entry, dict):
+                continue
+            version = entry.get("version")
+            url = entry.get("mp3") or entry.get("wav") or ""
+            if not isinstance(version, int) or not url:
+                continue
+            dest = out / f"{slug}_v{version}.mp3"
+            try:
+                file_resp = await client.get(url)
+                file_resp.raise_for_status()
+                dest.write_bytes(file_resp.content)
+                local_paths[version] = str(dest)
+            except Exception as e:
+                logger.warning("Failed to download version %s to %s: %s", version, dest, e)
 
     result = _format_context_result(data, local_paths)
     result["estimatedGenerationCredits"] = estimated_credits
